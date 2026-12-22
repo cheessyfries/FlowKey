@@ -1,0 +1,95 @@
+name: Build Unsigned FlowKey IPA
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: flowkey-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-unsigned-ipa:
+    name: Build FlowKey + FlowKeyExtension
+    runs-on: macos-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Show Xcode version
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Build unsigned app and keyboard extension
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project FlowKey.xcodeproj \
+            -scheme FlowKey \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/FlowKeyBuild" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Verify embedded keyboard extension
+        run: |
+          set -euo pipefail
+          APP_PATH="$RUNNER_TEMP/FlowKeyBuild/Build/Products/Release-iphoneos/FlowKey.app"
+          EXT_PATH="$APP_PATH/PlugIns/FlowKeyExtension.appex"
+
+          test -x "$APP_PATH/FlowKey"
+          test -x "$EXT_PATH/FlowKeyExtension"
+          test -f "$EXT_PATH/Info.plist"
+
+          EXTENSION_POINT=$(/usr/libexec/PlistBuddy -c "Print :NSExtension:NSExtensionPointIdentifier" "$EXT_PATH/Info.plist")
+          test "$EXTENSION_POINT" = "com.apple.keyboard-service"
+
+          APP_BUNDLE_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP_PATH/Info.plist")
+          EXT_BUNDLE_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$EXT_PATH/Info.plist")
+          echo "App bundle id: $APP_BUNDLE_ID"
+          echo "Extension bundle id: $EXT_BUNDLE_ID"
+          case "$EXT_BUNDLE_ID" in
+            "$APP_BUNDLE_ID".*) ;;
+            *) echo "Extension bundle id must be prefixed by the app bundle id" >&2; exit 1 ;;
+          esac
+
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          APP_PATH="$RUNNER_TEMP/FlowKeyBuild/Build/Products/Release-iphoneos/FlowKey.app"
+          PAYLOAD_DIR="$RUNNER_TEMP/FlowKeyPayload"
+          rm -rf "$PAYLOAD_DIR" FlowKey.ipa artifacts
+          mkdir -p "$PAYLOAD_DIR/Payload" artifacts
+          cp -R "$APP_PATH" "$PAYLOAD_DIR/Payload/FlowKey.app"
+
+          (
+            cd "$PAYLOAD_DIR"
+            /usr/bin/zip -qry "$GITHUB_WORKSPACE/FlowKey.ipa" Payload
+          )
+
+          cp FlowKey.ipa artifacts/FlowKey-unsigned.ipa
+          shasum -a 256 artifacts/FlowKey-unsigned.ipa | tee artifacts/FlowKey-unsigned.ipa.sha256
+
+          echo "IPA contents:"
+          unzip -l artifacts/FlowKey-unsigned.ipa | grep -E \
+            'Payload/FlowKey.app/FlowKey$|Payload/FlowKey.app/PlugIns/FlowKeyExtension.appex/FlowKeyExtension$|Payload/FlowKey.app/Info.plist$'
+
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: FlowKey-unsigned-ipa
+          path: artifacts/
+          if-no-files-found: error
+          retention-days: 14
